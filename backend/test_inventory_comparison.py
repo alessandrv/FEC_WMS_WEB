@@ -19,13 +19,14 @@ class InventoryComparisonTest(unittest.TestCase):
         self.db.execute('CREATE TABLE mag_giacenza (cod_articolo TEXT, rif_lotto TEXT, cod_magazzino TEXT, giacenza_gest NUMERIC)')
         source = ast.parse(Path(__file__).with_name('backend.py').read_text(encoding='utf-8'))
         functions = [n for n in source.body if isinstance(n, ast.FunctionDef)
-                     and n.name in ('get_inventario_differenze', 'create_inventario', 'get_inventari', 'trova_inventario', 'get_inventario_differenze_skyline', 'normalizza_movimento', '_normalize_value')]
+                     and n.name in ('get_inventario_differenze', 'create_inventario', 'get_inventari', 'trova_inventario', 'add_inventario', 'update_inventario', 'conta_json', 'pulisci_operatore',
+                                    'get_inventario_locazioni', 'set_inventario_locazione_completata', 'get_inventario_locazione', 'parse_locazione', 'articolo_da_barcode', 'get_inventario_differenze_skyline', 'normalizza_movimento', '_normalize_value')]
         for node in functions:
             node.decorator_list = []
         self.env = {
             'jsonify': lambda data: data, 'datetime': datetime,
             'connect_to_db': self.connect, 'pyodbc': SimpleNamespace(Error=sqlite3.Error),
-            'Decimal': Decimal, 'MAGAZZINO_PRINCIPALE': 'BAS01',
+            'Decimal': Decimal, 'MAGAZZINO_PRINCIPALE': 'BAS01', 'MAP_AREA': 'A',
             'request': SimpleNamespace(args={}),
             '_DOCUMENTO_RE': __import__('re').compile(r'(?:^|[,\s])(\d{4})\s*[,/-]\s*([A-Z]{1,3})\s*[,/-]\s*(\d+)\s*$'),
         }
@@ -76,6 +77,122 @@ class InventoryComparisonTest(unittest.TestCase):
         rows = self.env['get_inventario_differenze']()['rows']
         self.assertEqual([(r['codice_articolo'], r['movimento'], r['totale_inventario'], r['totale_wms']) for r in rows],
                          [('zzz', '1', 9, 15), ('zzz', '2', 9, 15), ('aaa-uncounted', '1', 0, 9)])
+
+    def prepare_rows_schema(self):
+        self.db.execute('DROP TABLE wms_inventario')
+        self.db.execute("""CREATE TABLE wms_inventario (id INTEGER PRIMARY KEY, ins_ts TEXT, id_art TEXT, id_mov TEXT,
+            area TEXT, scaffale TEXT, colonna TEXT, piano TEXT, qta INTEGER, ip_address TEXT, id_inventario INTEGER, operatore TEXT)""")
+        self.db.execute('''CREATE TABLE wms_inventario_locazioni (id_inventario INTEGER, area TEXT, scaffale TEXT,
+            colonna TEXT, piano TEXT, ins_ts TEXT, ip_address TEXT, operatore TEXT)''')
+        self.db.execute('CREATE TABLE wms_scaffali (area TEXT, scaffale TEXT, colonna TEXT, piano TEXT)')
+        self.db.executemany('INSERT INTO wms_scaffali VALUES (?, ?, ?, ?)', [('A', 'A', '01', '1'), ('A', 'B', '01', '1')])
+        self.db.execute('CREATE TABLE wms_v_mganag (amg_code TEXT, amg_desc TEXT, amg_des2 TEXT)')
+        self.db.execute("INSERT INTO wms_v_mganag VALUES ('ABC', 'Desc', '')")
+        self.db.execute('CREATE TABLE wms_v_movimenti (mov_code TEXT, gim_arti TEXT)')
+        self.env['log_operation'] = Mock()
+        # Same queries, without the Oracle-only row limit and with dates SQLite can return
+        real = self.db
+
+        class Cursor:
+            def __init__(self):
+                self.c = real.cursor()
+
+            def execute(self, sql, params=()):
+                params = [p.isoformat() if isinstance(p, datetime) else p for p in params]
+                self.c.execute(sql.replace('FETCH FIRST 1 ROWS ONLY', 'LIMIT 1'), params)
+
+            @staticmethod
+            def convert(row):
+                return row and [datetime.fromisoformat(v) if isinstance(v, str) and v[4:5] == '-' and 'T' in v else v
+                                for v in row]
+
+            def fetchone(self):
+                return self.convert(self.c.fetchone())
+
+            def fetchall(self):
+                return [self.convert(r) for r in self.c.fetchall()]
+
+            def close(self):
+                self.c.close()
+        self.env['connect_to_db'] = lambda: SimpleNamespace(cursor=Cursor, commit=real.commit, close=lambda: None)
+
+    def post(self, **data):
+        body = {'codice_articolo': 'ABC', 'movimento': '', 'locazione': 'A-A-01-1', 'quantita': '5', **data}
+        self.env['request'] = SimpleNamespace(json=body, remote_addr='10.0.0.1')
+        return self.env['add_inventario']()
+
+    def quantities(self):
+        return [r[0] for r in self.db.execute('SELECT qta FROM wms_inventario ORDER BY id')]
+
+    def test_already_counted_needs_force_and_matches_movement_and_location(self):
+        self.prepare_rows_schema()
+        self.assertEqual(self.post(operatore='  Marco   Rossi ')[1], 200)
+        body, status = self.post(quantita='7')
+        self.assertEqual(body['conte'][0]['operatore'], 'Marco Rossi')
+        self.assertEqual((status, body['codice']), (409, 'gia_contato'))
+        self.assertEqual((body['conte'][0]['quantita'], body['conte'][0]['ip_address']), (5, '10.0.0.1'))
+        self.assertEqual(self.quantities(), [5])
+        self.assertEqual(self.post(quantita='7', forza=['gia_contato'])[1], 200)
+        self.assertEqual(self.post(quantita='8', movimento='880')[1], 200)
+        self.assertEqual(self.post(quantita='9', locazione='A-B-01-1')[1], 200)
+        self.assertEqual(self.quantities(), [5, 7, 8, 9])
+
+    def test_unknown_article_needs_force_and_location_cannot_be_forced(self):
+        self.prepare_rows_schema()
+        body, status = self.post(codice_articolo='NUOVO')
+        self.assertEqual((status, body['codice']), (409, 'articolo_sconosciuto'))
+        self.assertEqual(self.quantities(), [])
+        self.assertEqual(self.post(codice_articolo='NUOVO', forza=['articolo_sconosciuto'])[1], 200)
+        # Forcing one check doesn't skip the other
+        self.assertEqual(self.post(codice_articolo='NUOVO', forza=['articolo_sconosciuto'])[0]['codice'], 'gia_contato')
+        self.assertEqual(self.post(locazione='A-Z-01-1', forza=['articolo_sconosciuto', 'gia_contato'])[1], 400)
+
+    def test_update_changes_only_the_quantity_of_that_row(self):
+        self.prepare_rows_schema()
+        self.post()
+        self.post(movimento='880')
+        for value, expected in (('12', 200), ('0', 400), ('x', 400), (None, 400)):
+            self.env['request'] = SimpleNamespace(get_json=lambda **k: {'quantita': value}, remote_addr='10.0.0.1')
+            self.assertEqual(self.env['update_inventario'](1)[1], expected)
+        self.env['request'] = SimpleNamespace(get_json=lambda **k: {'quantita': 3}, remote_addr='10.0.0.1')
+        self.assertEqual(self.env['update_inventario'](99)[1], 404)
+        self.assertEqual(self.quantities(), [12, 5])
+
+    def test_locations_progress_and_shelf_contents(self):
+        self.prepare_rows_schema()
+        self.add('wms_items', 'ABC', None, 5)
+        self.add('wms_items', 'ABC', '880', 6)
+        self.add('wms_items', 'GONE', '1', 0)
+        self.post()
+        self.post(quantita='1', forza=['gia_contato'])
+        self.post(locazione='A-B-01-1')
+        self.env['request'] = SimpleNamespace(args={})
+        rows = self.env['get_inventario_locazioni']()['locazioni']
+        self.assertEqual([tuple(r.values()) for r in rows], [('A-A-01-1', 2, 1, 1, False), ('A-B-01-1', 0, 0, 1, False)])
+        self.env['request'] = SimpleNamespace(args={'locazione': 'A-01-1'})
+        shelf = self.env['get_inventario_locazione']()
+        self.assertEqual([(r['movimento'], r['quantita_wms']) for r in shelf['attesi']], [(None, 5), ('880', 6)])
+        self.assertEqual([r['quantita'] for r in shelf['conte']], [5, 1])
+
+    def test_completion_is_declared_by_operators_per_inventory(self):
+        self.prepare_rows_schema()
+        self.db.execute('INSERT INTO wms_inventari VALUES (2, NULL)')
+
+        def mark(**data):
+            self.env['request'] = SimpleNamespace(get_json=lambda **k: data, remote_addr='10.0.0.1')
+            return self.env['set_inventario_locazione_completata']()[1]
+
+        def completed(inventory):
+            self.env['request'] = SimpleNamespace(args={'inventario': inventory})
+            return [r['locazione'] for r in self.env['get_inventario_locazioni']()['locazioni'] if r['completata']]
+        # A shelf without stock or counts can be completed, twice without duplicates
+        self.assertEqual([mark(inventario=2, locazione='A-B-01-1') for _ in range(2)], [200, 200])
+        self.assertEqual((completed(1), completed(2)), ([], ['A-B-01-1']))
+        self.env['request'] = SimpleNamespace(args={'inventario': 2, 'locazione': 'A-B-01-1'})
+        self.assertEqual(self.env['get_inventario_locazione']()['completata']['ip_address'], '10.0.0.1')
+        self.assertEqual(mark(inventario=2, locazione='A-Z-01-1'), 400)
+        self.assertEqual(mark(inventario=2, locazione='A-B-01-1', completata=False), 200)
+        self.assertEqual(completed(2), [])
 
     def test_create_rejects_missing_or_inexact_confirmation_before_db_access(self):
         def forbidden():

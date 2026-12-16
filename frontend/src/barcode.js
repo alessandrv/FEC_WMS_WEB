@@ -32,5 +32,12 @@ export const normalizzaMovimento = (value) => {
   return /^\d+$/.test(movimento) ? String(parseInt(movimento, 10)) : movimento;
 };
 
+// Location code 'A-C-01-1' ('C-01-1' means area A), same rules as the backend (parse_locazione); '' if it isn't one.
+// No article code has this form, so a shelf barcode can be scanned in the article field.
+export const normalizzaLocazione = (value) => {
+  const match = String(value || '').trim().toUpperCase().match(/^(?:([A-Z]{1,2})-)?([A-Z]{1,2})-(\d{1,3})-(\d{1,2})$/);
+  return match ? `${match[1] || 'A'}-${match[2]}-${match[3].padStart(2, '0')}-${match[4]}` : '';
+};
+
 // Article code from a scanned label or a plain article code
 export const articoloDaEtichetta = (value) => parseEtichetta(value).articolo;

@@ -6191,7 +6191,8 @@ def get_map_occupancy():
 
 
 # =============================================
-# INVENTARIO (sql/oracle/05_inventario.sql, 06_inventari_multipli.sql)
+# INVENTARIO (sql/oracle/05_inventario.sql, 06_inventari_multipli.sql, 07_inventario_locazioni.sql,
+# 08_inventario_operatore.sql)
 # =============================================
 
 def parse_locazione(value):
@@ -6205,6 +6206,10 @@ def parse_locazione(value):
     if colonna.isdigit():
         colonna = colonna.zfill(2)
     return area, scaffale, colonna, piano
+
+def pulisci_operatore(value):
+    """Operator name typed on the page, None when missing."""
+    return ' '.join(str(value or '').split())[:30].strip() or None
 
 def trova_inventario(cursor, value):
     """Id of the requested inventory, the latest one when not specified, None if it doesn't exist."""
@@ -6247,6 +6252,147 @@ def get_inventario_stock():
             conn.close()
 
 
+@app.route('/api/inventario/locazioni', methods=['GET'])
+def get_inventario_locazioni():
+    """Every warehouse location: whether an operator completed it (the progress), how many items were counted
+    and how many WMS expects there (only a hint: WMS may be wrong). Also used to recognise a scanned location."""
+    try:
+        conn = connect_to_db()
+        cursor = conn.cursor()
+        id_inventario = trova_inventario(cursor, request.args.get('inventario'))
+        if id_inventario is None:
+            return jsonify({'error': 'Inventario non trovato'}), 404
+        cursor.execute("""
+            WITH inv AS (
+                SELECT DISTINCT id_art, id_mov, area, scaffale, colonna, piano
+                FROM wms_inventario WHERE id_inventario = ?
+            ), stock AS (
+                SELECT id_art, id_mov, area, scaffale, colonna, piano
+                FROM wms_items GROUP BY id_art, id_mov, area, scaffale, colonna, piano
+                HAVING SUM(qta) > 0
+            ), attesi AS (
+                SELECT w.area, w.scaffale, w.colonna, w.piano, COUNT(*) AS articoli, COUNT(i.id_art) AS contati
+                FROM stock w LEFT JOIN inv i
+                  ON i.id_art = w.id_art AND (i.id_mov = w.id_mov OR (i.id_mov IS NULL AND w.id_mov IS NULL))
+                 AND i.area = w.area AND i.scaffale = w.scaffale AND i.colonna = w.colonna AND i.piano = w.piano
+                GROUP BY w.area, w.scaffale, w.colonna, w.piano
+            ), righe AS (
+                SELECT area, scaffale, colonna, piano, COUNT(*) AS righe
+                FROM inv GROUP BY area, scaffale, colonna, piano
+            )
+            SELECT s.area, s.scaffale, s.colonna, s.piano,
+                   COALESCE(a.articoli, 0), COALESCE(a.contati, 0), COALESCE(r.righe, 0),
+                   CASE WHEN c.area IS NULL THEN 0 ELSE 1 END
+            FROM wms_scaffali s
+            LEFT JOIN attesi a ON a.area = s.area AND a.scaffale = s.scaffale
+                              AND a.colonna = s.colonna AND a.piano = s.piano
+            LEFT JOIN righe r ON r.area = s.area AND r.scaffale = s.scaffale
+                             AND r.colonna = s.colonna AND r.piano = s.piano
+            LEFT JOIN wms_inventario_locazioni c ON c.id_inventario = ? AND c.area = s.area
+                             AND c.scaffale = s.scaffale AND c.colonna = s.colonna AND c.piano = s.piano
+            ORDER BY 1, 2, 3, 4
+        """, (id_inventario, id_inventario))
+        return jsonify({'locazioni': [{
+            'locazione': '-'.join(str(v) for v in r[0:4]),
+            'attesi': r[4], 'attesi_contati': r[5], 'righe': r[6], 'completata': bool(r[7]),
+        } for r in cursor.fetchall()]})
+    except pyodbc.Error as e:
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if 'cursor' in locals():
+            cursor.close()
+        if 'conn' in locals():
+            conn.close()
+
+
+@app.route('/api/inventario/locazione', methods=['GET'])
+def get_inventario_locazione():
+    """What WMS expects in one location, plus every count already entered there."""
+    locazione = parse_locazione(request.args.get('locazione'))
+    if not locazione:
+        return jsonify({'error': 'Locazione non valida (formato A-C-01-1)'}), 400
+    try:
+        conn = connect_to_db()
+        cursor = conn.cursor()
+        id_inventario = trova_inventario(cursor, request.args.get('inventario'))
+        if id_inventario is None:
+            return jsonify({'error': 'Inventario non trovato'}), 404
+        cursor.execute("""
+            SELECT w.id_art, w.id_mov, w.qta, TRIM(mg.amg_desc || ' ' || mg.amg_des2)
+            FROM (SELECT id_art, id_mov, SUM(qta) AS qta FROM wms_items
+                  WHERE area = ? AND scaffale = ? AND colonna = ? AND piano = ?
+                  GROUP BY id_art, id_mov HAVING SUM(qta) > 0) w
+            LEFT JOIN wms_v_mganag mg ON mg.amg_code = w.id_art
+            ORDER BY w.id_art, w.id_mov
+        """, locazione)
+        attesi = [{'codice_articolo': r[0], 'movimento': r[1], 'quantita_wms': r[2], 'descrizione': r[3]}
+                  for r in cursor.fetchall()]
+        cursor.execute("""
+            SELECT id, id_art, id_mov, qta, ip_address, ins_ts, operatore FROM wms_inventario
+            WHERE id_inventario = ? AND area = ? AND scaffale = ? AND colonna = ? AND piano = ?
+            ORDER BY id
+        """, (id_inventario, *locazione))
+        conte = [conta_json(r) for r in cursor.fetchall()]
+        cursor.execute("""
+            SELECT ip_address, ins_ts, operatore FROM wms_inventario_locazioni
+            WHERE id_inventario = ? AND area = ? AND scaffale = ? AND colonna = ? AND piano = ?
+        """, (id_inventario, *locazione))
+        row = cursor.fetchone()
+        completata = {'ip_address': row[0], 'timestamp': row[1].isoformat(), 'operatore': row[2]} if row else None
+        return jsonify({'locazione': '-'.join(locazione), 'attesi': attesi, 'conte': conte, 'completata': completata})
+    except pyodbc.Error as e:
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if 'cursor' in locals():
+            cursor.close()
+        if 'conn' in locals():
+            conn.close()
+
+
+@app.route('/api/inventario/locazione/completata', methods=['POST'])
+def set_inventario_locazione_completata():
+    """Mark a location as completely counted, or reopen it (completata: false)."""
+    data = request.get_json(silent=True) or {}
+    locazione = parse_locazione(data.get('locazione'))
+    if not locazione:
+        return jsonify({'error': 'Locazione non valida (formato A-C-01-1)'}), 400
+    try:
+        conn = connect_to_db()
+        cursor = conn.cursor()
+        id_inventario = trova_inventario(cursor, data.get('inventario'))
+        if id_inventario is None:
+            return jsonify({'error': 'Inventario non trovato'}), 404
+        cursor.execute("SELECT 1 FROM wms_scaffali WHERE area = ? AND scaffale = ? AND colonna = ? AND piano = ?",
+                       locazione)
+        if cursor.fetchone() is None:
+            return jsonify({'error': f"Locazione {'-'.join(locazione)} non presente in magazzino"}), 400
+        cursor.execute("""
+            DELETE FROM wms_inventario_locazioni
+            WHERE id_inventario = ? AND area = ? AND scaffale = ? AND colonna = ? AND piano = ?
+        """, (id_inventario, *locazione))
+        if data.get('completata', True):
+            cursor.execute("""
+                INSERT INTO wms_inventario_locazioni (id_inventario, area, scaffale, colonna, piano, ins_ts, ip_address, operatore)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (id_inventario, *locazione, datetime.now().replace(microsecond=0), request.remote_addr,
+                  pulisci_operatore(data.get('operatore'))))
+        conn.commit()
+        return jsonify({'success': True}), 200
+    except pyodbc.Error as e:
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if 'cursor' in locals():
+            cursor.close()
+        if 'conn' in locals():
+            conn.close()
+
+
+def conta_json(r):
+    """(id, id_art, id_mov, qta, ip_address, ins_ts, operatore) of a count"""
+    return {'id': r[0], 'codice_articolo': r[1], 'movimento': r[2], 'quantita': r[3], 'ip_address': r[4],
+            'timestamp': r[5].isoformat() if r[5] else None, 'operatore': r[6]}
+
+
 @app.route('/api/inventario', methods=['GET'])
 def get_inventario():
     """Rows of one inventory (default: the latest), newest first. per_page=0 returns every row (Excel export)."""
@@ -6262,9 +6408,9 @@ def get_inventario():
 
         where_clause, params = "i.id_inventario = ?", [id_inventario]
         if search_text:
-            where_clause += """ AND (UPPER(i.id_art) LIKE ? OR UPPER(i.id_mov) LIKE ? OR i.ip_address LIKE ?
+            where_clause += """ AND (UPPER(i.id_art) LIKE ? OR UPPER(i.id_mov) LIKE ? OR i.ip_address LIKE ? OR UPPER(i.operatore) LIKE ?
                                OR i.area || '-' || i.scaffale || '-' || i.colonna || '-' || i.piano LIKE ?)"""
-            params += [f"%{search_text}%"] * 4
+            params += [f"%{search_text}%"] * 5
 
         cursor.execute(f"SELECT COUNT(*) FROM wms_inventario i WHERE {where_clause}", params)
         total = cursor.fetchone()[0]
@@ -6274,7 +6420,7 @@ def get_inventario():
             per_page = min(per_page, 200)
             paging = f"OFFSET {(page - 1) * per_page} ROWS FETCH NEXT {per_page} ROWS ONLY"
         cursor.execute(f"""
-            SELECT i.id, i.ins_ts, i.id_art, i.id_mov, i.area, i.scaffale, i.colonna, i.piano, i.qta, i.ip_address,
+            SELECT i.id, i.ins_ts, i.id_art, i.id_mov, i.area, i.scaffale, i.colonna, i.piano, i.qta, i.ip_address, i.operatore,
                    TRIM(mg.amg_desc || ' ' || mg.amg_des2) AS descrizione
               FROM wms_inventario i
               LEFT JOIN wms_v_mganag mg ON mg.amg_code = i.id_art
@@ -6292,6 +6438,7 @@ def get_inventario():
             'locazione': f"{row.area}-{row.scaffale}-{row.colonna}-{row.piano}",
             'quantita': row.qta,
             'ip_address': row.ip_address,
+            'operatore': row.operatore,
             'is_mine': row.ip_address == current_ip,
         } for row in cursor.fetchall()]
 
@@ -6321,6 +6468,10 @@ def add_inventario():
         return jsonify({'error': 'Locazione non valida (formato A-C-01-1)'}), 400
     if quantita is None or quantita <= 0:
         return jsonify({'error': 'Quantità non valida'}), 400
+    if len(codice_articolo) > 20:
+        return jsonify({'error': 'Codice articolo troppo lungo (massimo 20 caratteri)'}), 400
+    # Checks the operator has confirmed to skip: the page asks, then sends the same row again
+    forza = data.get('forza') or []
 
     try:
         conn = connect_to_db()
@@ -6330,27 +6481,43 @@ def add_inventario():
             return jsonify({'error': 'Inventario non trovato'}), 404
 
         cursor.execute("SELECT 1 FROM wms_v_mganag WHERE amg_code = ? FETCH FIRST 1 ROWS ONLY", (codice_articolo,))
-        if cursor.fetchone() is None:
-            return jsonify({'error': f"Articolo {codice_articolo} non presente in anagrafica"}), 400
+        in_anagrafica = cursor.fetchone() is not None
 
         cursor.execute("SELECT 1 FROM wms_scaffali WHERE area = ? AND scaffale = ? AND colonna = ? AND piano = ?",
                        locazione)
         if cursor.fetchone() is None:
             return jsonify({'error': f"Locazione {'-'.join(locazione)} non presente in magazzino"}), 400
 
+        if not in_anagrafica and 'articolo_sconosciuto' not in forza:
+            return jsonify({'codice': 'articolo_sconosciuto',
+                            'error': f"Articolo {codice_articolo} non presente in anagrafica"}), 409
+
+        if 'gia_contato' not in forza:
+            movement_filter = 'id_mov = ?' if movimento else 'id_mov IS NULL'
+            cursor.execute(f"""
+                SELECT id, id_art, id_mov, qta, ip_address, ins_ts, operatore FROM wms_inventario
+                WHERE id_inventario = ? AND id_art = ? AND area = ? AND scaffale = ? AND colonna = ? AND piano = ?
+                  AND {movement_filter}
+                ORDER BY id
+            """, (id_inventario, codice_articolo, *locazione) + ((movimento,) if movimento else ()))
+            conte = [conta_json(r) for r in cursor.fetchall()]
+            if conte:
+                return jsonify({'codice': 'gia_contato', 'conte': conte,
+                                'error': f"Articolo {codice_articolo} già contato in {'-'.join(locazione)}"}), 409
+
         # A movement that doesn't contain the article is saved anyway: the page only warns
         warning = None
-        if movimento:
+        if movimento and in_anagrafica:
             cursor.execute("SELECT 1 FROM wms_v_movimenti WHERE mov_code = ? AND gim_arti = ? FETCH FIRST 1 ROWS ONLY",
                            (movimento, codice_articolo))
             if cursor.fetchone() is None:
                 warning = f"L'articolo {codice_articolo} non risulta nel movimento {movimento}"
 
         cursor.execute("""
-            INSERT INTO wms_inventario (id_inventario, ins_ts, id_art, id_mov, area, scaffale, colonna, piano, qta, ip_address)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            INSERT INTO wms_inventario (id_inventario, ins_ts, id_art, id_mov, area, scaffale, colonna, piano, qta, ip_address, operatore)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (id_inventario, datetime.now().replace(microsecond=0), codice_articolo, movimento, *locazione, quantita,
-             request.remote_addr))
+             request.remote_addr, pulisci_operatore(data.get('operatore'))))
         conn.commit()
 
         return jsonify({'success': True, 'warning': warning, 'movimento': movimento,
@@ -6495,6 +6662,7 @@ def get_inventari():
 def create_inventario():
     if (request.get_json(silent=True) or {}).get('confirmation') != 'confermo':
         return jsonify({'error': 'Scrivi esattamente confermo per iniziare un nuovo inventario.'}), 400
+    operatore = pulisci_operatore(request.get_json(silent=True).get('operatore'))
     try:
         conn = connect_to_db()
         cursor = conn.cursor()
@@ -6502,8 +6670,8 @@ def create_inventario():
         cursor.execute('LOCK TABLE wms_inventari IN EXCLUSIVE MODE NOWAIT')
         cursor.execute('SELECT COALESCE(MAX(id), 0) + 1 FROM wms_inventari')
         new_id = cursor.fetchone()[0]
-        cursor.execute('INSERT INTO wms_inventari (id, ins_ts, ip_address) VALUES (?, ?, ?)',
-                       (new_id, datetime.now().replace(microsecond=0), request.remote_addr))
+        cursor.execute('INSERT INTO wms_inventari (id, ins_ts, ip_address, operatore) VALUES (?, ?, ?, ?)',
+                       (new_id, datetime.now().replace(microsecond=0), request.remote_addr, operatore))
         conn.commit()
     except pyodbc.Error as e:
         if 'conn' in locals():
@@ -6517,9 +6685,53 @@ def create_inventario():
     log_operation(
         operation_type='INVENTARIO_NUOVO',
         operation_details=f'Iniziato inventario {new_id}',
+        user=operatore,
         ip_address=request.remote_addr, can_undo=False,
     )
     return jsonify({'success': True, 'id': new_id})
+
+
+@app.route('/api/inventario/<int:row_id>', methods=['PUT'])
+def update_inventario(row_id):
+    """Correct the quantity of a count."""
+    data = request.get_json(silent=True) or {}
+    try:
+        quantita = int(str(data.get('quantita', '')).strip())
+    except ValueError:
+        quantita = 0
+    if quantita <= 0:
+        return jsonify({'error': 'Quantità non valida'}), 400
+    try:
+        conn = connect_to_db()
+        cursor = conn.cursor()
+        cursor.execute("SELECT id_art, id_mov, area, scaffale, colonna, piano, qta FROM wms_inventario WHERE id = ?",
+                       (row_id,))
+        row = cursor.fetchone()
+        if row is None:
+            return jsonify({'error': 'Riga non trovata'}), 404
+        cursor.execute("UPDATE wms_inventario SET qta = ? WHERE id = ?", (quantita, row_id))
+        conn.commit()
+
+        locazione = '-'.join(str(v) for v in row[2:6])
+        log_operation(
+            operation_type="INVENTARIO_UPDATE",
+            operation_details=f"Modificata riga inventario {row_id}: articolo {row[0]} in {locazione} da {row[6]} a {quantita}",
+            user=pulisci_operatore(data.get('operatore')),
+            ip_address=request.remote_addr,
+            article_code=row[0],
+            source_location=locazione,
+            quantity=quantita,
+            can_undo=False,
+            additional_data={'movimento': row[1], 'quantita_precedente': row[6]}
+        )
+        return jsonify({'success': True}), 200
+    except pyodbc.Error as e:
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if 'cursor' in locals():
+            cursor.close()
+        if 'conn' in locals():
+            conn.close()
 
 
 @app.route('/api/inventario/<int:row_id>', methods=['DELETE'])
@@ -6527,7 +6739,7 @@ def delete_inventario(row_id):
     try:
         conn = connect_to_db()
         cursor = conn.cursor()
-        cursor.execute("SELECT id_art, id_mov, area, scaffale, colonna, piano, qta, ip_address FROM wms_inventario WHERE id = ?",
+        cursor.execute("SELECT id_art, id_mov, area, scaffale, colonna, piano, qta, ip_address, operatore FROM wms_inventario WHERE id = ?",
                        (row_id,))
         row = cursor.fetchone()
         if row is None:
@@ -6539,7 +6751,8 @@ def delete_inventario(row_id):
         locazione = f"{row.area}-{row.scaffale}-{row.colonna}-{row.piano}"
         log_operation(
             operation_type="INVENTARIO_DELETE",
-            operation_details=f"Eliminata riga inventario {row_id}: {row.qta} articolo {row.id_art} in {locazione} (inserita da {row.ip_address})",
+            operation_details=f"Eliminata riga inventario {row_id}: {row.qta} articolo {row.id_art} in {locazione} (inserita da {row.operatore or row.ip_address})",
+            user=pulisci_operatore(request.args.get('operatore')),
             ip_address=request.remote_addr,
             article_code=row.id_art,
             source_location=locazione,
