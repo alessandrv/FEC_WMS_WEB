@@ -1,6 +1,6 @@
 import React, { useRef, useState, useEffect, useCallback } from 'react';
-import { Input, Table, Button, Typography, Card, Row, Col, Modal, message, Tooltip, Space, Popconfirm, Tag } from 'antd';
-import { CloseCircleOutlined, DeleteOutlined, DownloadOutlined, EnvironmentOutlined, ReloadOutlined } from '@ant-design/icons';
+import { Input, Table, Button, Typography, Card, Row, Col, Modal, message, Tooltip, Space, Popconfirm, Tag, Select, Alert } from 'antd';
+import { CloseCircleOutlined, DeleteOutlined, DownloadOutlined, EnvironmentOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import axios from 'axios';
 import * as XLSX from 'xlsx';
 import './FiveInputPage.css';
@@ -10,9 +10,21 @@ import { isEtichetta, parseEtichetta } from './barcode';
 const { Title } = Typography;
 
 const API = `${process.env.REACT_APP_API_URL}/api/inventario`;
+const API_INVENTARI = `${process.env.REACT_APP_API_URL}/api/inventari`;
 const REFRESH_MS = 5000;
 
+// Inventories are shown by date; the time is added only when another one has the same date
+const nomeInventario = (id, inventari) => {
+  const data = (inv) => new Date(inv.timestamp).toLocaleDateString('it-IT');
+  const inventario = inventari.find((inv) => inv.id === id);
+  if (!inventario) return '';
+  const giorno = data(inventario);
+  if (!inventari.some((inv) => inv.id !== id && data(inv) === giorno)) return giorno;
+  return `${giorno} ${new Date(inventario.timestamp).toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })}`;
+};
+
 // Inventory counts are saved in wms_inventario (one row per count) and exported to Excel from here.
+// Every count belongs to one inventory (wms_inventari): the page opens on the latest one.
 // Movement: ADAPTA number ('83754') or Skyline document ('2026/CA/48'); a scanned package label fills both
 // the article and the movement.
 const FiveInputPage = () => {
@@ -29,13 +41,19 @@ const FiveInputPage = () => {
   const [differencesTime, setDifferencesTime] = useState(null);
   const [comparing, setComparing] = useState(false);
   const [differenceSearch, setDifferenceSearch] = useState('');
-  const [resetOpen, setResetOpen] = useState(false);
+  const [newOpen, setNewOpen] = useState(false);
   const [confirmation, setConfirmation] = useState('');
-  const [resetting, setResetting] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [inventari, setInventari] = useState([]);
+  const [inventarioId, setInventarioId] = useState(null);
   const [skylineComparison, setSkylineComparison] = useState(null);
   const [skylineLoading, setSkylineLoading] = useState(false);
   const [skylineSearch, setSkylineSearch] = useState('');
   const skylineRequest = useRef(0);
+  const differencesRequest = useRef(0);
+  const rowsRequest = useRef(0);
+  const inventarioRef = useRef(null);
+  const latestRef = useRef(null);
 
   const [rows, setRows] = useState([]);
   const [total, setTotal] = useState(0);
@@ -95,24 +113,76 @@ const FiveInputPage = () => {
   }, [stockArticle, stockMovement, locazione]);
 
   useEffect(() => {
-    articoloRef.current?.focus();
+    locazioneRef.current?.focus();
   }, []);
 
+  // Everything shown belongs to one inventory: drop it, and any response still in flight, when switching
+  const selectInventario = useCallback((id) => {
+    inventarioRef.current = id;
+    rowsRequest.current += 1;
+    differencesRequest.current += 1;
+    skylineRequest.current += 1;
+    setInventarioId(id);
+    setRows([]);
+    setTotal(0);
+    setCurrentPage(1);
+    setDifferences(null);
+    setDifferencesTime(null);
+    setComparing(false);
+    setSkylineComparison(null);
+    setSkylineLoading(false);
+  }, []);
+
+  // Opens on the latest inventory and follows it when another operator starts a new one;
+  // an older inventory chosen from the menu stays selected
+  useEffect(() => {
+    let active = true;
+    const fetchInventari = async () => {
+      try {
+        const list = (await axios.get(API_INVENTARI)).data.inventari || [];
+        if (!active || !list.length) return;
+        setInventari(list);
+        const latest = list[0].id;
+        const current = inventarioRef.current;
+        if (current === null || (current === latestRef.current && latest > current)) {
+          selectInventario(latest);
+          if (current !== null) message.info(`È iniziato un nuovo inventario (${nomeInventario(latest, list)}): ora è quello selezionato`, 6);
+        }
+        latestRef.current = Math.max(latest, latestRef.current || 0);
+      } catch (error) {
+        console.error('Error fetching inventories:', error);
+        if (active && inventarioRef.current === null) {
+          message.error({ key: 'inventari', content: 'Errore nel caricamento degli inventari' });
+        }
+      }
+    };
+    fetchInventari();
+    const timer = setInterval(fetchInventari, REFRESH_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [selectInventario]);
+
   const fetchRows = useCallback(async (showLoading = false) => {
+    if (inventarioId === null) return;
+    const requestId = ++rowsRequest.current;
     if (showLoading) setLoading(true);
     try {
       const response = await axios.get(API, {
-        params: { page: currentPage, per_page: pageSize, search_text: searchText.trim() },
+        params: { inventario: inventarioId, page: currentPage, per_page: pageSize, search_text: searchText.trim() },
       });
+      if (requestId !== rowsRequest.current) return;
       setRows(response.data.rows || []);
       setTotal(response.data.total || 0);
     } catch (error) {
       console.error('Error fetching inventory:', error);
       if (showLoading) message.error('Errore nel caricamento delle righe di inventario');
     } finally {
-      if (showLoading) setLoading(false);
+      // A newer request may be a silent refresh, so always clear the spinner
+      setLoading(false);
     }
-  }, [currentPage, pageSize, searchText]);
+  }, [inventarioId, currentPage, pageSize, searchText]);
 
   // Live view: rows inserted by every operator appear without reloading
   useEffect(() => {
@@ -128,7 +198,7 @@ const FiveInputPage = () => {
     }
   };
 
-  // A scanned package label carries the movement too: fill it and go on to the location
+  // A scanned package label carries the movement too: fill it and go straight to the quantity
   const handleArticoloKeyDown = (e) => {
     if (e.key !== 'Enter') return;
     e.preventDefault();
@@ -137,7 +207,7 @@ const FiveInputPage = () => {
       setArticolo(etichetta.articolo);
       if (etichetta.movimento) {
         setMovimento(etichetta.movimento);
-        locazioneRef.current?.focus();
+        quantitaRef.current?.focus();
         return;
       }
     }
@@ -151,10 +221,16 @@ const FiveInputPage = () => {
       return;
     }
 
+    if (inventarioId === null) {
+      message.error('Nessun inventario selezionato.');
+      return;
+    }
+
     setSaving(true);
     try {
       const scannedLabel = isEtichetta(articolo) ? parseEtichetta(articolo) : null;
       const response = await axios.post(API, {
+        inventario: inventarioId,
         codice_articolo: scannedLabel?.articolo || articolo,
         movimento: scannedLabel?.movimento || movimento,
         locazione,
@@ -215,40 +291,36 @@ const FiveInputPage = () => {
   };
 
   const compareInventory = async () => {
+    const requestId = ++differencesRequest.current;
     setComparing(true);
     setDifferences(null);
     try {
-      const response = await axios.get(`${API}/differenze`);
+      const response = await axios.get(`${API}/differenze`, { params: { inventario: inventarioId } });
+      if (requestId !== differencesRequest.current) return;
       setDifferences(response.data.rows);
       setDifferencesTime(response.data.timestamp);
     } catch (error) {
-      message.error('Errore nel confronto inventario e WMS');
+      if (requestId === differencesRequest.current) message.error('Errore nel confronto inventario e WMS');
     } finally {
-      setComparing(false);
+      if (requestId === differencesRequest.current) setComparing(false);
     }
   };
 
-  const resetInventory = async () => {
-    if (confirmation !== 'confermo' || resetting) return;
-    setResetting(true);
+  const createInventario = async () => {
+    if (confirmation !== 'confermo' || creating) return;
+    setCreating(true);
     try {
-      const response = await axios.post(`${API}/reset`, { confirmation });
-      setRows([]);
-      setTotal(0);
-      setDifferences(null);
-      setDifferencesTime(null);
-      skylineRequest.current += 1;
-      setSkylineComparison(null);
-      setSkylineLoading(false);
-      setResetOpen(false);
+      const { id } = (await axios.post(API_INVENTARI, { confirmation })).data;
+      setNewOpen(false);
       setConfirmation('');
-      setCurrentPage(1);
-      fetchRows(true);
-      message.success(`Inventario azzerato: ${response.data.deleted} righe eliminate`);
+      setInventari((list) => [{ id, timestamp: new Date().toISOString(), righe: 0 }, ...list.filter((inv) => inv.id !== id)]);
+      latestRef.current = id;
+      selectInventario(id);
+      message.success('Nuovo inventario iniziato');
     } catch (error) {
-      message.error(error.response?.data?.error || 'Errore durante l’azzeramento inventario');
+      message.error(error.response?.data?.error || 'Errore durante la creazione dell’inventario');
     } finally {
-      setResetting(false);
+      setCreating(false);
     }
   };
 
@@ -257,7 +329,7 @@ const FiveInputPage = () => {
     setSkylineLoading(true);
     setSkylineComparison(null);
     try {
-      const response = await axios.get(`${API}/differenze-skyline`);
+      const response = await axios.get(`${API}/differenze-skyline`, { params: { inventario: inventarioId } });
       if (requestId === skylineRequest.current) setSkylineComparison(response.data);
     } catch (error) {
       if (requestId === skylineRequest.current) message.error('Errore nel confronto con Skyline');
@@ -269,8 +341,9 @@ const FiveInputPage = () => {
   const exportExcel = async () => {
     setExporting(true);
     try {
-      const response = await axios.get(API, { params: { per_page: 0 } });
+      const response = await axios.get(API, { params: { inventario: inventarioId, per_page: 0 } });
       const data = (response.data.rows || []).map((row) => ({
+        INVENTARIO: nomeInventario(inventarioId, inventari),
         DATA: row.timestamp,
         CODICE_ARTICOLO: row.codice_articolo,
         DESCRIZIONE: row.descrizione || '',
@@ -282,7 +355,7 @@ const FiveInputPage = () => {
       const workbook = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(data), 'Inventario');
       const stamp = new Date().toISOString().slice(0, 16).replace('T', '_').replace(':', '');
-      XLSX.writeFile(workbook, `inventario_${stamp}.xlsx`);
+      XLSX.writeFile(workbook, `inventario_${nomeInventario(inventarioId, inventari).replace(/\//g, '-').replace(/[ :]/g, '')}_export_${stamp}.xlsx`);
       message.success(`Esportate ${data.length} righe`);
     } catch (error) {
       console.error('Error exporting inventory:', error);
@@ -328,12 +401,55 @@ const FiveInputPage = () => {
     },
   ];
 
+  const isOldInventario = inventari.length > 0 && inventarioId !== null && inventarioId < inventari[0].id;
+
   return (
     <div className="five-input-page">
       <Title level={2} className="title">Inventario</Title>
 
+      <Space wrap style={{ marginBottom: 16 }}>
+        <Select
+          aria-label="Inventario"
+          value={inventarioId}
+          onChange={selectInventario}
+          loading={inventarioId === null}
+          placeholder="Seleziona inventario"
+          style={{ width: 320 }}
+          options={inventari.map((inv) => ({
+            value: inv.id,
+            label: `${nomeInventario(inv.id, inventari)} (${inv.righe} righe)`,
+          }))}
+        />
+        <Button icon={<PlusOutlined />} onClick={() => { setConfirmation(''); setNewOpen(true); }}>
+          Nuovo inventario
+        </Button>
+      </Space>
+      {isOldInventario && (
+        <Alert type="warning" showIcon style={{ marginBottom: 16 }}
+          message={`Stai lavorando sull'inventario del ${nomeInventario(inventarioId, inventari)}, che non è l'ultimo`}
+          description="Le righe aggiunte finiranno in questo inventario. I confronti usano le giacenze attuali, non quelle di allora." />
+      )}
+
       <Card className="card">
         <Row gutter={16}>
+          <Col xs={24} sm={12} md={6}>
+            <div className="field-label">Locazione</div>
+            <Space.Compact className="input-small">
+              <Input
+                ref={locazioneRef}
+                value={locazione}
+                onChange={(e) => setLocazione(e.target.value.toUpperCase())}
+                onKeyDown={(e) => focusNext(e, articoloRef)}
+                placeholder="A-C-01-1"
+              />
+              <Tooltip title="Seleziona dalla mappa">
+                <Button icon={<EnvironmentOutlined />} onClick={() => setIsMapOpen(true)} />
+              </Tooltip>
+              <Tooltip title="Pulisci locazione">
+                <Button icon={<CloseCircleOutlined />} onClick={clearLocazione} disabled={!locazione} />
+              </Tooltip>
+            </Space.Compact>
+          </Col>
           <Col xs={24} sm={12} md={6}>
             <div className="field-label">Codice articolo</div>
             <Input
@@ -351,28 +467,10 @@ const FiveInputPage = () => {
               ref={movimentoRef}
               value={movimento}
               onChange={(e) => setMovimento(e.target.value)}
-              onKeyDown={(e) => focusNext(e, locazioneRef)}
+              onKeyDown={(e) => focusNext(e, quantitaRef)}
               placeholder="83754 o 2026/CA/48"
               className="input-small"
             />
-          </Col>
-          <Col xs={24} sm={12} md={6}>
-            <div className="field-label">Locazione</div>
-            <Space.Compact className="input-small">
-              <Input
-                ref={locazioneRef}
-                value={locazione}
-                onChange={(e) => setLocazione(e.target.value.toUpperCase())}
-                onKeyDown={(e) => focusNext(e, quantitaRef)}
-                placeholder="A-C-01-1"
-              />
-              <Tooltip title="Seleziona dalla mappa">
-                <Button icon={<EnvironmentOutlined />} onClick={() => setIsMapOpen(true)} />
-              </Tooltip>
-              <Tooltip title="Pulisci locazione">
-                <Button icon={<CloseCircleOutlined />} onClick={clearLocazione} disabled={!locazione} />
-              </Tooltip>
-            </Space.Compact>
           </Col>
           <Col xs={24} sm={12} md={6}>
             <div className="field-label inventory-quantity-label">
@@ -419,11 +517,8 @@ const FiveInputPage = () => {
             <Tooltip title="Aggiorna">
               <Button icon={<ReloadOutlined />} onClick={() => fetchRows(true)} />
             </Tooltip>
-            <Button icon={<DownloadOutlined />} onClick={exportExcel} loading={exporting}>
+            <Button icon={<DownloadOutlined />} onClick={exportExcel} disabled={inventarioId === null} loading={exporting}>
               Esporta Excel
-            </Button>
-            <Button danger onClick={() => { setConfirmation(''); setResetOpen(true); }}>
-              Azzera inventario
             </Button>
           </Space>
         }
@@ -452,10 +547,11 @@ const FiveInputPage = () => {
       </Card>
 
       <Card title="Differenze inventario / WMS" style={{ marginTop: 16 }}
-        extra={<Button onClick={compareInventory} loading={comparing}>Calcola differenze</Button>}>
+        extra={<Button onClick={compareInventory} disabled={inventarioId === null} loading={comparing}>Calcola differenze</Button>}>
         <p>Verifica finale su tutto il magazzino, per articolo, movimento e locazione.
           Le righe di inventario della stessa combinazione vengono sommate.
-          Le locazioni non ancora contate appariranno come mancanti in inventario.
+          Prima le righe inventariate, poi le altre locazioni degli articoli inventariati, infine gli articoli mai contati.
+          Le giacenze totali sommano tutte le locazioni e i movimenti dell'articolo.
           Differenza = inventario − WMS.</p>
         {differencesTime && <p>Confronto del {new Date(differencesTime).toLocaleString('it-IT')}. Ricalcola dopo modifiche o nuove conte.</p>}
         {differences !== null && <>
@@ -474,13 +570,15 @@ const FiveInputPage = () => {
               { title: 'Inventario', dataIndex: 'quantita_inventario' },
               { title: 'WMS', dataIndex: 'quantita_wms' },
               { title: 'Differenza', dataIndex: 'differenza', render: (v) => <Tag color={v < 0 ? 'red' : 'orange'}>{v > 0 ? '+' : ''}{v}</Tag> },
+              { title: 'Giacenza totale inventariata', dataIndex: 'totale_inventario' },
+              { title: 'Giacenza totale WMS', dataIndex: 'totale_wms' },
               { title: 'Esito', dataIndex: 'tipo' },
             ]} />
         </>}
       </Card>
 
       <Card title="Differenze totali inventario / Skyline" style={{ marginTop: 16 }}
-        extra={<Button onClick={() => compareSkyline()} loading={skylineLoading}>Confronta Skyline</Button>}>
+        extra={<Button onClick={() => compareSkyline()} disabled={inventarioId === null} loading={skylineLoading}>Confronta Skyline</Button>}>
         <p>Totali senza distinzione di locazione. Differenza = inventario − Skyline.
           {' '}Tutti i movimenti e lotti vengono sommati per articolo.
           {' '}Gli articoli presenti su un solo lato sono inclusi; le quantità uguali sono escluse.</p>
@@ -503,16 +601,16 @@ const FiveInputPage = () => {
         </>}
       </Card>
 
-      <Modal title="Azzera inventario per un nuovo anno" open={resetOpen}
-        onCancel={() => { if (!resetting) setResetOpen(false); }}
-        closable={!resetting} maskClosable={!resetting}
-        onOk={resetInventory} confirmLoading={resetting} okText="Elimina tutto l’inventario"
-        cancelText="Annulla" cancelButtonProps={{ disabled: resetting }}
-        okButtonProps={{ danger: true, disabled: confirmation !== 'confermo' }}>
-        <p>Tutte le righe di inventario saranno eliminate definitivamente. Esporta Excel prima di procedere se vuoi conservarle.
-          Le giacenze WMS rimangono invariate.</p>
+      <Modal title="Inizia un nuovo inventario" open={newOpen}
+        onCancel={() => { if (!creating) setNewOpen(false); }}
+        closable={!creating} maskClosable={!creating}
+        onOk={createInventario} confirmLoading={creating} okText="Inizia nuovo inventario"
+        cancelText="Annulla" cancelButtonProps={{ disabled: creating }}
+        okButtonProps={{ disabled: confirmation !== 'confermo' }}>
+        <p>Il nuovo inventario parte vuoto e diventa quello attivo per tutti gli operatori.
+          Gli inventari precedenti restano consultabili dal menu a tendina.</p>
         <p>Scrivi <strong>confermo</strong> per procedere.</p>
-        <Input aria-label="Conferma azzeramento" value={confirmation} disabled={resetting}
+        <Input aria-label="Conferma nuovo inventario" value={confirmation} disabled={creating}
           onChange={(e) => setConfirmation(e.target.value)} autoComplete="off" />
       </Modal>
 

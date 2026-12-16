@@ -6191,7 +6191,7 @@ def get_map_occupancy():
 
 
 # =============================================
-# INVENTARIO (sql/oracle/05_inventario.sql)
+# INVENTARIO (sql/oracle/05_inventario.sql, 06_inventari_multipli.sql)
 # =============================================
 
 def parse_locazione(value):
@@ -6205,6 +6205,19 @@ def parse_locazione(value):
     if colonna.isdigit():
         colonna = colonna.zfill(2)
     return area, scaffale, colonna, piano
+
+def trova_inventario(cursor, value):
+    """Id of the requested inventory, the latest one when not specified, None if it doesn't exist."""
+    if value in (None, ''):
+        cursor.execute("SELECT MAX(id) FROM wms_inventari")
+        return cursor.fetchone()[0]
+    try:
+        id_inventario = int(value)
+    except (TypeError, ValueError):
+        return None
+    cursor.execute("SELECT id FROM wms_inventari WHERE id = ?", (id_inventario,))
+    row = cursor.fetchone()
+    return row[0] if row else None
 
 @app.route('/api/inventario/stock', methods=['GET'])
 def get_inventario_stock():
@@ -6236,19 +6249,22 @@ def get_inventario_stock():
 
 @app.route('/api/inventario', methods=['GET'])
 def get_inventario():
-    """Inventory rows, newest first. per_page=0 returns every row (Excel export)."""
+    """Rows of one inventory (default: the latest), newest first. per_page=0 returns every row (Excel export)."""
     page = max(request.args.get('page', 1, type=int), 1)
     per_page = request.args.get('per_page', 50, type=int)
     search_text = (request.args.get('search_text') or '').strip().upper()
     try:
         conn = connect_to_db()
         cursor = conn.cursor()
+        id_inventario = trova_inventario(cursor, request.args.get('inventario'))
+        if id_inventario is None:
+            return jsonify({'error': 'Inventario non trovato'}), 404
 
-        where_clause, params = "1=1", []
+        where_clause, params = "i.id_inventario = ?", [id_inventario]
         if search_text:
-            where_clause = """(UPPER(i.id_art) LIKE ? OR UPPER(i.id_mov) LIKE ? OR i.ip_address LIKE ?
+            where_clause += """ AND (UPPER(i.id_art) LIKE ? OR UPPER(i.id_mov) LIKE ? OR i.ip_address LIKE ?
                                OR i.area || '-' || i.scaffale || '-' || i.colonna || '-' || i.piano LIKE ?)"""
-            params = [f"%{search_text}%"] * 4
+            params += [f"%{search_text}%"] * 4
 
         cursor.execute(f"SELECT COUNT(*) FROM wms_inventario i WHERE {where_clause}", params)
         total = cursor.fetchone()[0]
@@ -6309,6 +6325,9 @@ def add_inventario():
     try:
         conn = connect_to_db()
         cursor = conn.cursor()
+        id_inventario = trova_inventario(cursor, data.get('inventario'))
+        if id_inventario is None:
+            return jsonify({'error': 'Inventario non trovato'}), 404
 
         cursor.execute("SELECT 1 FROM wms_v_mganag WHERE amg_code = ? FETCH FIRST 1 ROWS ONLY", (codice_articolo,))
         if cursor.fetchone() is None:
@@ -6328,9 +6347,9 @@ def add_inventario():
                 warning = f"L'articolo {codice_articolo} non risulta nel movimento {movimento}"
 
         cursor.execute("""
-            INSERT INTO wms_inventario (ins_ts, id_art, id_mov, area, scaffale, colonna, piano, qta, ip_address)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (datetime.now().replace(microsecond=0), codice_articolo, movimento, *locazione, quantita,
+            INSERT INTO wms_inventario (id_inventario, ins_ts, id_art, id_mov, area, scaffale, colonna, piano, qta, ip_address)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (id_inventario, datetime.now().replace(microsecond=0), codice_articolo, movimento, *locazione, quantita,
              request.remote_addr))
         conn.commit()
 
@@ -6349,14 +6368,24 @@ def get_inventario_differenze():
     try:
         conn = connect_to_db()
         cursor = conn.cursor()
+        id_inventario = trova_inventario(cursor, request.args.get('inventario'))
+        if id_inventario is None:
+            return jsonify({'error': 'Inventario non trovato'}), 404
         # Aggregate before joining: multiple counts/packages must not multiply quantities.
+        # Counted rows come first, then uncounted locations of counted articles, then everything else.
+        # Totals are per article, over every movement and location.
         cursor.execute("""
             WITH inv AS (
                 SELECT id_art, id_mov, area, scaffale, colonna, piano, SUM(qta) AS qta
-                FROM wms_inventario GROUP BY id_art, id_mov, area, scaffale, colonna, piano
+                FROM wms_inventario WHERE id_inventario = ?
+                GROUP BY id_art, id_mov, area, scaffale, colonna, piano
             ), stock AS (
                 SELECT id_art, id_mov, area, scaffale, colonna, piano, SUM(qta) AS qta
                 FROM wms_items GROUP BY id_art, id_mov, area, scaffale, colonna, piano
+            ), inv_tot AS (
+                SELECT id_art, SUM(qta) AS qta FROM inv GROUP BY id_art
+            ), stock_tot AS (
+                SELECT id_art, SUM(qta) AS qta FROM stock GROUP BY id_art
             )
             SELECT COALESCE(i.id_art, w.id_art), COALESCE(i.id_mov, w.id_mov),
                    COALESCE(i.area, w.area), COALESCE(i.scaffale, w.scaffale),
@@ -6364,18 +6393,25 @@ def get_inventario_differenze():
                    COALESCE(i.qta, 0), COALESCE(w.qta, 0),
                    CASE WHEN i.id_art IS NULL THEN 'Mancante in inventario'
                         WHEN w.id_art IS NULL THEN 'Assente nel WMS'
-                        ELSE 'Quantità diversa' END
+                        ELSE 'Quantità diversa' END,
+                   COALESCE(it.qta, 0), COALESCE(wt.qta, 0),
+                   CASE WHEN i.id_art IS NOT NULL THEN 0
+                        WHEN it.id_art IS NOT NULL THEN 1
+                        ELSE 2 END AS priorita
             FROM inv i FULL OUTER JOIN stock w
               ON i.id_art = w.id_art AND (i.id_mov = w.id_mov OR (i.id_mov IS NULL AND w.id_mov IS NULL))
              AND i.area = w.area AND i.scaffale = w.scaffale AND i.colonna = w.colonna AND i.piano = w.piano
+            LEFT JOIN inv_tot it ON it.id_art = COALESCE(i.id_art, w.id_art)
+            LEFT JOIN stock_tot wt ON wt.id_art = COALESCE(i.id_art, w.id_art)
             WHERE COALESCE(i.qta, 0) <> COALESCE(w.qta, 0)
-            ORDER BY 3, 4, 5, 6, 1, 2
-        """)
+            ORDER BY 12, 1, 2, 3, 4, 5, 6
+        """, (id_inventario,))
         rows = [{
             'codice_articolo': r[0], 'movimento': r[1],
             'locazione': '-'.join(str(v) for v in r[2:6]),
             'quantita_inventario': r[6], 'quantita_wms': r[7],
             'differenza': r[6] - r[7], 'tipo': r[8],
+            'totale_inventario': r[9], 'totale_wms': r[10],
         } for r in cursor.fetchall()]
         return jsonify({'rows': rows, 'timestamp': datetime.now().isoformat(timespec='seconds')})
     except pyodbc.Error as e:
@@ -6392,15 +6428,19 @@ def get_inventario_differenze_skyline():
     try:
         conn = connect_to_db()
         cursor = conn.cursor()
+        id_inventario = trova_inventario(cursor, request.args.get('inventario'))
+        if id_inventario is None:
+            return jsonify({'error': 'Inventario non trovato'}), 404
         # A single statement gives both sides the same Oracle read-consistent snapshot.
         cursor.execute("""
             SELECT TRIM(id_art), SUM(qta), 0
-              FROM wms_inventario GROUP BY TRIM(id_art)
+              FROM wms_inventario WHERE id_inventario = ?
+             GROUP BY TRIM(id_art)
             UNION ALL
             SELECT TRIM(cod_articolo), 0, SUM(giacenza_gest)
               FROM mag_giacenza WHERE TRIM(cod_magazzino) = ?
              GROUP BY TRIM(cod_articolo)
-        """, (MAGAZZINO_PRINCIPALE,))
+        """, (id_inventario, MAGAZZINO_PRINCIPALE))
         totals = {}
         for article, counted, skyline in cursor.fetchall():
             key = article
@@ -6426,17 +6466,44 @@ def get_inventario_differenze_skyline():
             conn.close()
 
 
-@app.route('/api/inventario/reset', methods=['POST'])
-def reset_inventario():
-    if (request.get_json(silent=True) or {}).get('confirmation') != 'confermo':
-        return jsonify({'error': 'Scrivi esattamente confermo per eliminare tutto l’inventario.'}), 400
+@app.route('/api/inventari', methods=['GET'])
+def get_inventari():
+    """Every inventory, newest first, with the number of counted rows."""
     try:
         conn = connect_to_db()
         cursor = conn.cursor()
-        cursor.execute('LOCK TABLE wms_inventario IN EXCLUSIVE MODE NOWAIT')
-        cursor.execute('SELECT COUNT(*) FROM wms_inventario')
-        deleted = cursor.fetchone()[0]
-        cursor.execute('DELETE FROM wms_inventario')
+        cursor.execute("""
+            SELECT n.id, n.ins_ts, (SELECT COUNT(*) FROM wms_inventario i WHERE i.id_inventario = n.id)
+              FROM wms_inventari n
+             ORDER BY n.id DESC
+        """)
+        return jsonify({'inventari': [{
+            'id': r[0],
+            'timestamp': r[1].isoformat() if r[1] else None,
+            'righe': r[2],
+        } for r in cursor.fetchall()]})
+    except pyodbc.Error as e:
+        return jsonify({'error': str(e)}), 500
+    finally:
+        if 'cursor' in locals():
+            cursor.close()
+        if 'conn' in locals():
+            conn.close()
+
+
+@app.route('/api/inventari', methods=['POST'])
+def create_inventario():
+    if (request.get_json(silent=True) or {}).get('confirmation') != 'confermo':
+        return jsonify({'error': 'Scrivi esattamente confermo per iniziare un nuovo inventario.'}), 400
+    try:
+        conn = connect_to_db()
+        cursor = conn.cursor()
+        # The lock keeps the ids consecutive when two operators create at the same time
+        cursor.execute('LOCK TABLE wms_inventari IN EXCLUSIVE MODE NOWAIT')
+        cursor.execute('SELECT COALESCE(MAX(id), 0) + 1 FROM wms_inventari')
+        new_id = cursor.fetchone()[0]
+        cursor.execute('INSERT INTO wms_inventari (id, ins_ts, ip_address) VALUES (?, ?, ?)',
+                       (new_id, datetime.now().replace(microsecond=0), request.remote_addr))
         conn.commit()
     except pyodbc.Error as e:
         if 'conn' in locals():
@@ -6448,11 +6515,11 @@ def reset_inventario():
         if 'conn' in locals():
             conn.close()
     log_operation(
-        operation_type='INVENTARIO_RESET',
-        operation_details=f'Azzeramento inventario: eliminate {deleted} righe',
+        operation_type='INVENTARIO_NUOVO',
+        operation_details=f'Iniziato inventario {new_id}',
         ip_address=request.remote_addr, can_undo=False,
     )
-    return jsonify({'success': True, 'deleted': deleted})
+    return jsonify({'success': True, 'id': new_id})
 
 
 @app.route('/api/inventario/<int:row_id>', methods=['DELETE'])
